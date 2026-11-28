@@ -1,55 +1,45 @@
 {
   description = "gopkcs11 - CGO-free PKCS#11 binding for Go using purego";
 
+  # Inputs are tack pins (.tack/pins.toml); `tack update` moves them. These
+  # placeholders only let a plain flake `follows` them (see nix.md).
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    flake-utils.url = "github:numtide/flake-utils";
-    flake-checks.url = "github:kradalby/flake-checks";
-    flake-checks.inputs.nixpkgs.follows = "nixpkgs";
-    flake-checks.inputs.flake-utils.follows = "flake-utils";
+    empty = {
+      url = "file+https://raw.githubusercontent.com/NixOS/nixpkgs/619c39f6eac5d1ed6b8f073a9414baf7034b2356/nixos/tests/empty-file";
+      flake = false;
+    };
+    nixpkgs.follows = "empty";
+    go.follows = "empty";
+    flake-utils.follows = "empty";
   };
 
   outputs =
-    {
-      self,
-      nixpkgs,
-      flake-utils,
-      flake-checks,
-    }:
+    { ... }@args:
+    let
+      inputs = (import ./.tack) {
+        overrides = args.tackOverrides or { };
+        flakeInputs = args;
+      };
+      inherit (inputs) nixpkgs flake-utils kranix;
+    in
     # nixpkgs 26.11 dropped x86_64-darwin, and importing it for that system
     # throws at eval time, so enumerate the systems still supported instead of
     # using eachDefaultSystem.
     flake-utils.lib.eachSystem [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ] (
       system:
       let
-        # Build the Go toolchain and Go-based dev tools against the latest Go
-        # (go_latest / buildGoLatestModule) rather than the default `go`, which
-        # still resolves to an older release in nixpkgs. golangci-lint and gopls
-        # already track go_latest upstream, so only gofumpt and gotools need the
-        # override. goimports (gotools) ships wrapped with a `go` on PATH, and
-        # that `go` must be at least the go.mod directive or GOTOOLCHAIN=auto
-        # tries to fetch a toolchain inside the network-less treefmt sandbox.
-        goOverlay = _: prev: {
-          gofumpt = prev.gofumpt.override { buildGoModule = prev.buildGoLatestModule; };
-          gotools = prev.gotools.override {
-            buildGoModule = prev.buildGoLatestModule;
-            go = prev.go_latest;
-          };
-        };
-
-        pkgs = import nixpkgs {
-          inherit system;
-          overlays = [ goOverlay ];
-        };
-        fc = flake-checks.lib;
+        pkgs = nixpkgs.legacyPackages.${system};
+        kn = kranix.lib;
         common = {
           inherit pkgs;
           root = ./.;
           pname = "gopkcs11";
           version = "0.0.1";
           vendorHash = "sha256-aFsBTavLgOD/jIrJ916kkiKmBRqW3P0fLw5cU4LzWik=";
-          goPkg = pkgs.go_latest;
+          # go.dev's newest Go; nixpkgs lags it.
+          goSource = inputs.go;
         };
+        tools = kn.goDevTools common;
 
         softhsm2-lib = "${pkgs.softhsm}/lib/softhsm/libsofthsm2.so";
 
@@ -57,25 +47,24 @@
         # exist on Linux (CI runs x86_64-linux). The softhsm integration tests
         # hard-fail without a module, so gotest provides softhsm + config.
         goOutputs = pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-          packages.default = fc.goBuild common;
-          formatter = fc.formatter common;
+          formatter = kn.formatter common;
           checks = {
-            build = fc.goBuild common;
-            golangci-lint = fc.goLint common;
-            formatting = fc.goFormat common;
+            build = kn.goBuild common;
+            golangci-lint = kn.goLint common;
+            formatting = kn.goFormat common;
             # zconst.go / zerror_strings.go are derived from the vendored
             # PKCS#11 v2.40 header. constgen is //go:build ignore, so it is
             # invisible to `go generate ./...` and must be named as a file
             # path; pkcs11t.h is not a .go file, so the src filter needs it
             # spelled out or the generator has nothing to read.
-            generate = fc.goGenerate (
+            generate = kn.goGenerate (
               common
               // {
                 extraSrc = [ ./pkcs11t.h ];
                 generateCommand = "go run ./cmd/constgen/main.go";
               }
             );
-            gotest = fc.goTest (
+            gotest = kn.goTest (
               common
               // {
                 # -race also turns on checkptr, which catches invalid
@@ -103,10 +92,10 @@
       // {
         devShells.default = pkgs.mkShell {
           buildInputs = [
-            pkgs.go_latest
-            pkgs.gopls
-            pkgs.gofumpt
-            pkgs.golangci-lint
+            tools.go
+            tools.gopls
+            tools.gofumpt
+            tools.golangci-lint
             pkgs.prek
             pkgs.softhsm
             pkgs.opensc
